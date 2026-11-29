@@ -2239,6 +2239,171 @@ button {
 /* Close button a destra quando pannello è da sinistra */
 .library-panel:not(.from-right) #library-close { margin-left: auto; }
 
+/* ==========================================================================
+   LIBRERIA A STRISCE (v2-128) — vista alternativa all'albero + maniglia larghezza.
+   Tutto con prefisso .lib-…: lo stile dell'albero non cambia.
+   ========================================================================== */
+
+/* Larghezza: di partenza 290px a strisce (300px albero, come prima); la maniglia
+   la cambia via --lib-larghezza. Sotto i 600px resta l'85vw di sempre. */
+@media (min-width: 601px) {
+    .library-panel             { width: var(--lib-larghezza, 300px); max-width: 90vw; }
+    .library-panel.lib-strisce { width: var(--lib-larghezza, 290px); }
+}
+
+/* Interruttore Strisce / Albero nell'intestazione */
+.library-header > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.library-header .lib-vista {
+    display: inline-flex;
+    flex-shrink: 0;
+    margin-left: auto;
+    margin-right: 8px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+}
+.library-header .lib-vista button {
+    font-size: 0.68rem;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 4px 7px;
+    border-radius: 0;
+    color: var(--text-muted);
+}
+.library-header .lib-vista button[aria-pressed="true"],
+.library-header .lib-vista button[aria-pressed="true"]:hover { background: var(--accent); color: #fff; }
+.library-panel #library-vista + #library-close { margin-left: 0; }
+
+/* Albero nascosto solo quando le strisce sono pronte (caricamento, «Connetti», errori restano nell'albero) */
+.lib-strisce-vista { display: none; }
+.library-panel.lib-strisce.lib-strisce-pronta .library-tree { display: none; }
+.library-panel.lib-strisce.lib-strisce-pronta .lib-strisce-vista {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+}
+.lib-strisce-interno { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+
+/* Percorso */
+.lib-strisce-percorso {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.8rem;
+    flex-shrink: 0;
+}
+.lib-strisce-percorso button {
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 4px 5px;
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
+.lib-strisce-percorso button:hover { background: var(--bg-elevated); }
+.lib-strisce-percorso i { color: var(--text-muted); font-style: normal; }
+.lib-strisce-percorso b { padding: 4px 5px; color: var(--text); overflow-wrap: anywhere; }
+
+/* Corpo: linguette sul lato ESTERNO (verso il bordo dello schermo), contenuto accanto */
+.lib-strisce-corpo { flex: 1; display: flex; min-height: 0; }
+.library-panel.from-right .lib-strisce-corpo { flex-direction: row-reverse; }
+.lib-strisce-linguette {
+    display: flex;
+    flex-flow: column wrap;          /* seconda colonna solo se manca l'altezza */
+    align-content: flex-start;
+    gap: 3px;
+    /* 30px liberi verso il bordo: lì sta la linguetta fissa che apre/chiude la libreria */
+    padding: 6px 0 6px 30px;
+    overflow-x: auto;
+    flex: none;
+    max-width: 48%;
+}
+.library-panel.from-right .lib-strisce-linguette { padding: 6px 30px 6px 0; flex-wrap: wrap-reverse; }
+.lib-striscia {
+    flex: none;
+    min-height: 56px;
+    max-height: 150px;
+    width: 34px;
+    border: 0;
+    border-radius: 8px 0 0 8px;      /* ruotata di 180°: appare arrotondata verso il contenuto */
+    cursor: pointer;
+    background: var(--lib-fondo, var(--bg-elevated));
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.15;
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    padding: 8px 3px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: hidden;                /* al massimo due righe nella larghezza della linguetta */
+    text-align: center;
+    opacity: 0.8;
+}
+.lib-striscia:hover { opacity: 1; }
+.lib-striscia[aria-current="true"] {
+    opacity: 1;
+    width: 38px;
+    background: var(--lib-fondo-on, #e2e8f0);
+    box-shadow: inset -4px 0 0 var(--lib-colore, #94a3b8);
+}
+.library-panel.from-right .lib-striscia { border-radius: 0 8px 8px 0; }
+.library-panel.from-right .lib-striscia[aria-current="true"] { box-shadow: inset 4px 0 0 var(--lib-colore, #94a3b8); }
+.lib-striscia:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Contenuto: righe dell'albero; nomi lunghi a capo invece dell'ellissi */
+.lib-strisce-contenuto {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 6px 4px;
+    border-left: 3px solid var(--lib-colore, var(--border));
+    transition: opacity 0.15s;
+}
+.library-panel.from-right .lib-strisce-contenuto { border-left: 0; border-right: 3px solid var(--lib-colore, var(--border)); }
+.lib-strisce-contenuto .tree-label { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+.lib-strisce--attesa .lib-strisce-contenuto { opacity: 0.55; }
+.lib-strisce-contenuto::-webkit-scrollbar { width: 4px; }
+.lib-strisce-contenuto::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+/* Maniglia sul bordo verso la lavagna (si specchia col lato); solo a pannello aperto */
+.lib-maniglia { display: none; }
+@media (min-width: 601px) {
+    .library-panel.open .lib-maniglia {
+        display: flex;
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        right: -10px;
+        width: 12px;
+        align-items: center;
+        justify-content: center;
+        cursor: col-resize;
+        touch-action: none;
+        z-index: 2;
+    }
+    .library-panel.open.from-right .lib-maniglia { right: auto; left: -10px; }
+    .lib-maniglia::before {
+        content: '';
+        width: 4px;
+        height: 54px;
+        border-radius: 2px;
+        background: rgba(100, 116, 139, 0.35);
+    }
+    .lib-maniglia:hover::before,
+    .lib-maniglia.attiva::before { background: var(--accent); }
+}
+
 
 /* ===== PULSANTE EXIT FULLSCREEN ===== */
 .exit-fs-btn {

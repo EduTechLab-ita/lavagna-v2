@@ -1289,6 +1289,17 @@ class LibraryManager {
 
         // Cache indentazioni lezioni: { [folderId]: { fileId: 1 } }
         this._indentCache = {};
+
+        // Vista «a strisce» (v2-128): contenitore accanto all'albero, che resta il ripiego
+        this.strisceEl = document.getElementById('library-strisce');
+        this._applicaVista();
+        document.getElementById('library-vista')?.addEventListener('click', (e) => {
+            const b = e.target.closest?.('[data-vista]');
+            if (!b) return;
+            e.stopPropagation();
+            this._cambiaVista(b.dataset.vista);
+        });
+        this._initManiglia();
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -1358,6 +1369,7 @@ class LibraryManager {
             return;
         }
 
+        this.panel.classList.remove('lib-strisce-pronta'); // caricamento/«Connetti»/errori si vedono nell'albero
         this.treeEl.innerHTML = '<div class="tree-loading">Caricamento...</div>';
 
         if (!this.drive.isConnected()) {
@@ -1377,6 +1389,7 @@ class LibraryManager {
         // Controlla cache localStorage
         const _renderFromData = async () => {
             await this.drive._ensureLessonsFolder();
+            this._aggiornaStrisce(); // in parallelo all'albero; non lancia mai
             this.treeEl.innerHTML = '';
             await this._renderCompleto(this.treeEl);
             if (!this.treeEl.hasChildNodes()) {
@@ -1501,6 +1514,7 @@ class LibraryManager {
                 this.treeEl.scrollTop = scrollPos;
             }
             this._treeLoaded = true;
+            this._aggiornaStrisce(); // stessa ricostruzione silenziosa anche per le strisce
             // Aggiorna timestamp cache dopo fetch riuscito
             try {
                 localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now() }));
@@ -1527,6 +1541,7 @@ class LibraryManager {
      */
     async _highlightCurrentLesson(retries = 3) {
         if (!this.currentFileId) return;
+        this._evidenziaInStrisce(); // vista a strisce: solo se la lezione è nella cartella mostrata
         const panel = this.treeEl;
         if (!panel) return;
         panel.querySelectorAll('.lesson-item--active').forEach(el => el.classList.remove('lesson-item--active'));
@@ -1637,6 +1652,345 @@ class LibraryManager {
     }
 
     // ──────────────────────────────────────────────────────────────────────────
+    // VISTA A STRISCE (v2-128) — alternativa all'albero, che resta intatto e si
+    // costruisce comunque in #library-tree (nascosto finché le strisce sono pronte).
+    // Una CARTELLA CORRENTE (percorso = [{id, nome}] sotto la cartella Lezioni):
+    // in alto il percorso, sul lato esterno le cartelle sorelle come linguette,
+    // accanto il contenuto, costruito con lo stesso renderTree dell'albero.
+    // ──────────────────────────────────────────────────────────────────────────
+
+    _vistaStrisce() {
+        try { return localStorage.getItem('eduboard-lib-vista') !== 'albero'; } catch (_) { return true; }
+    }
+
+    _applicaVista() {
+        const strisce = this._vistaStrisce();
+        this.panel?.classList.toggle('lib-strisce', strisce);
+        document.querySelectorAll('#library-vista [data-vista]').forEach(b =>
+            b.setAttribute('aria-pressed', String((b.dataset.vista === 'strisce') === strisce)));
+    }
+
+    _cambiaVista(vista) {
+        try { localStorage.setItem('eduboard-lib-vista', vista === 'albero' ? 'albero' : 'strisce'); } catch (_) {}
+        this._applicaVista();
+        // l'albero è già pronto sotto; le strisce si (ri)costruiscono restando visibili
+        if (this._vistaStrisce()) this._aggiornaStrisce(); // a Drive scollegato non fa nulla
+        else if (this.currentFileId && this._treeLoaded) this._highlightCurrentLesson();
+    }
+
+    /** Percorso memorizzato per account (l'email entra nella chiave). null = niente salvato. */
+    _chiavePercorso() { return 'eduboard-lib-percorso:' + (this.drive?.userEmail || ''); }
+
+    _leggiPercorso() {
+        try {
+            const v = JSON.parse(localStorage.getItem(this._chiavePercorso()) || 'null');
+            return Array.isArray(v) ? LibraryManager._pulisciPercorso(v) : null;
+        } catch (_) { return null; }
+    }
+
+    static _pulisciPercorso(v) {
+        return (Array.isArray(v) ? v : []).filter(x => x && x.id).slice(0, 12)
+            .map(x => ({ id: String(x.id), nome: String(x.nome || '') }));
+    }
+
+    /** Salva il percorso nel browser e (con un ritardo, per non scrivere a ogni clic) in _prefs.json. */
+    _salvaPercorso(percorso, suDrive = true) {
+        const pulito = LibraryManager._pulisciPercorso(percorso);
+        try { localStorage.setItem(this._chiavePercorso(), JSON.stringify(pulito)); } catch (_) {}
+        clearTimeout(this._percorsoTimer);
+        if (!suDrive) return;
+        const email = this.drive?.userEmail || '';
+        this._percorsoTimer = setTimeout(() => {
+            if ((this.drive?.userEmail || '') === email) this._scriviPercorsoSuDrive(pulito);
+        }, 2000);
+    }
+
+    /** Scrittura immediata del campo 'percorso' in _prefs.json (stesso merge di _savePrefs). */
+    _scriviPercorsoSuDrive(percorso) {
+        return Promise.resolve(this.drive?._savePrefs?.({ percorso })).catch(() => {});
+    }
+
+    /** Controlla il percorso dall'alto (un elenco cartelle per livello, in parallelo):
+     *  si ferma alla prima cartella che non c'è più e aggiorna i nomi.
+     *  incerto = un elenco non si è potuto leggere (rete): il troncamento non va memorizzato. */
+    async _validaPercorso(percorso) {
+        const p = LibraryManager._pulisciPercorso(percorso);
+        const genitori = [this.drive.lessonsFolderId, ...p.slice(0, -1).map(x => x.id)];
+        const esiti = await Promise.allSettled(genitori.map(id => this.drive.listFolders(id)));
+        if (esiti[0].status === 'rejected') throw esiti[0].reason;
+        let n = 0, incerto = false;
+        for (; n < p.length; n++) {
+            if (esiti[n].status === 'rejected') { incerto = true; break; }
+            const c = esiti[n].value.find(f => f.id === p[n].id);
+            if (!c) break;
+            p[n] = { id: c.id, nome: c.name };
+        }
+        return { percorso: p.slice(0, n), fratelli: n ? esiti[n - 1].value : [], incerto };
+    }
+
+    /** Ricostruisce la vista a strisce (silenziosa: la vecchia resta a schermo fino alla nuova).
+     *  Ritorna il contenitore del contenuto, o null (vista albero, superata da un'altra, errore).
+     *  Con lancia=true gli errori risalgono a chi ha chiamato (navigazione dell'utente). */
+    async _aggiornaStrisce(percorso = null, lancia = false) {
+        if (!this.strisceEl || !this._vistaStrisce()) return null;
+        const tok = this._strisceTok = (this._strisceTok || 0) + 1;
+        try {
+            if (!this.drive.isConnected()) return null;
+            await this.drive._ensureLessonsFolder();
+            let richiesto = percorso || this._leggiPercorso();
+            if (!richiesto) {
+                // niente su questo dispositivo: quello scritto su Drive (altro dispositivo)
+                const prefs = await this.drive._getPrefs();
+                richiesto = LibraryManager._pulisciPercorso(prefs?.percorso);
+            }
+            const { percorso: p, fratelli, incerto } = await this._validaPercorso(richiesto);
+            if (tok !== this._strisceTok) return null;
+            const { interno, main } = await this._costruisciStrisce(p, fratelli);
+            if (tok !== this._strisceTok) return null;
+            this.strisceEl.innerHTML = '';
+            this.strisceEl.appendChild(interno);
+            this.panel.classList.add('lib-strisce-pronta');
+            // «+ Cartella» crea nella cartella mostrata anche dopo ripristino/«segui lezione»
+            // (_puntoSelezionato invece resta solo per le azioni dell'utente)
+            this.currentFolderId = main._cartellaId;
+            if (!incerto && JSON.stringify(p) !== JSON.stringify(LibraryManager._pulisciPercorso(richiesto))) {
+                this._salvaPercorso(p); // cartella sparita/rinominata: si ricorda quella valida
+            }
+            if (this.currentFileId) this._evidenziaInStrisce();
+            return main;
+        } catch (err) {
+            if (lancia && tok === this._strisceTok) throw err;
+            console.warn('[EduBoard] vista a strisce:', err?.message || err);
+            return null;
+        }
+    }
+
+    /** DOM della vista: percorso, linguette delle sorelle, contenuto (via renderTree). */
+    async _costruisciStrisce(p, fratelli) {
+        const radice = { id: this.drive.lessonsFolderId, nome: 'Libreria' };
+        const corrente = p.length ? p[p.length - 1] : radice;
+        const interno = document.createElement('div');
+        interno.className = 'lib-strisce-interno';
+
+        // Percorso: antenati cliccabili (si risale, senza salto), corrente in grassetto
+        const briciole = document.createElement('div');
+        briciole.className = 'lib-strisce-percorso';
+        const livelli = [radice, ...p];
+        livelli.forEach((liv, i) => {
+            if (i === livelli.length - 1) {
+                const b = document.createElement('b');
+                b.dataset.id = liv.id;
+                b.textContent = liv.nome;
+                briciole.appendChild(b);
+                return;
+            }
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.id = liv.id;
+            btn.textContent = liv.nome;
+            btn.title = liv.nome;
+            btn.addEventListener('click', (e) => { e.stopPropagation(); this._vaiAlPercorso(p.slice(0, i)); });
+            const sep = document.createElement('i');
+            sep.textContent = '›';
+            briciole.append(btn, sep);
+        });
+
+        const corpo = document.createElement('div');
+        corpo.className = 'lib-strisce-corpo';
+        const colore = (id) => {
+            const c = localStorage.getItem('folder-color-' + id) || null;
+            return c && /^#[0-9a-f]{6}$/i.test(c) ? c : null;
+        };
+        // Linguette: le cartelle sorelle della corrente (stesso genitore)
+        if (p.length) {
+            const colonna = document.createElement('div');
+            colonna.className = 'lib-strisce-linguette';
+            for (const f of fratelli) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'lib-striscia';
+                btn.dataset.id = f.id;
+                btn.textContent = f.name;
+                btn.title = f.name;
+                const c = colore(f.id);
+                if (c) {
+                    btn.style.setProperty('--lib-colore', c);
+                    btn.style.setProperty('--lib-fondo', _hexToRgba(c, 0.30));
+                    btn.style.setProperty('--lib-fondo-on', _hexToRgba(c, 0.55));
+                }
+                if (f.id === corrente.id) btn.setAttribute('aria-current', 'true');
+                btn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    if (f.id === corrente.id) return;
+                    this._vaiAlPercorso([...p.slice(0, -1), { id: f.id, nome: f.name }], true);
+                });
+                colonna.appendChild(btn);
+            }
+            corpo.appendChild(colonna);
+        }
+
+        // Contenuto: le stesse righe dell'albero (rinomina, elimina, colori, ordine, indent, DnD)
+        const main = document.createElement('div');
+        main.className = 'lib-strisce-contenuto';
+        main._percorso = p;           // segno per renderTree: qui la riga cartella fa entrare
+        main._cartellaId = corrente.id;
+        const cc = colore(corrente.id);
+        if (cc) main.style.setProperty('--lib-colore', cc);
+        corpo.appendChild(main);
+        interno.append(briciole, corpo);
+
+        await this.renderTree(corrente.id, main, 0);
+        if (!main.children.length) main.innerHTML = '<div class="tree-empty">Cartella vuota</div>';
+        return { interno, main };
+    }
+
+    /** Azione dell'utente nella vista a strisce: va alla cartella in fondo a `nuovo`.
+     *  salta=true (linguetta o riga cartella): riapre l'ultima lezione usata lì. */
+    async _vaiAlPercorso(nuovo, salta = false) {
+        const prima = this._leggiPercorso();
+        const corrente = nuovo.length ? nuovo[nuovo.length - 1].id : this.drive.lessonsFolderId;
+        // come _selectFolder: «+ Cartella» e «Salva» lavorano nella cartella corrente
+        this.currentFolderId = corrente;
+        this._puntoSelezionato = { folderId: corrente, fileId: null };
+        const punto = this._puntoSelezionato;
+        this._salvaPercorso(nuovo);
+        this.strisceEl?.classList.add('lib-strisce--attesa');
+        try {
+            const main = await this._aggiornaStrisce(nuovo, true);
+            // superata da un'altra costruzione, o l'utente ha già toccato altro: niente salto
+            if (!main || this._puntoSelezionato !== punto) return;
+            if (main._cartellaId !== corrente) {
+                // cartella non più esistente: si è risaliti al primo antenato valido
+                this.currentFolderId = main._cartellaId;
+                this._puntoSelezionato = { folderId: main._cartellaId, fileId: null };
+                return;
+            }
+            if (salta) this._saltaAlSegnaposto(corrente, main).catch(() => {});
+        } catch (err) {
+            this._salvaPercorso(prima || [], false);
+            toast('Non riesco ad aprire la cartella: ' + (err?.message || err), 'error');
+        } finally {
+            this.strisceEl?.classList.remove('lib-strisce--attesa');
+        }
+    }
+
+    /** Evidenzia la lezione corrente nel contenuto delle strisce, se c'è. */
+    _evidenziaInStrisce() {
+        const el = this.strisceEl;
+        if (!el?.querySelectorAll) return;
+        el.querySelectorAll('.lesson-item--active').forEach(x => x.classList.remove('lesson-item--active'));
+        const riga = this.currentFileId && el.querySelector(`.tree-item.lesson[data-file-id="${this.currentFileId}"]`);
+        if (!riga) return;
+        riga.classList.add('lesson-item--active');
+        setTimeout(() => riga.scrollIntoView?.({ block: 'nearest', behavior: 'auto' }), 60);
+    }
+
+    /** Rinomina senza ricostruire: riga del contenuto, linguetta, percorso e percorso memorizzato. */
+    _rinominaInStrisce(id, nome) {
+        try {
+            const el = this.strisceEl;
+            if (!el?.querySelector) return;
+            const riga = el.querySelector(`.tree-item[data-file-id="${id}"], .tree-item.folder[data-folder-id="${id}"]`);
+            const et = riga?.querySelector('.tree-label');
+            if (et) et.textContent = nome;
+            if (riga?._entry) riga._entry.name = nome;
+            el.querySelectorAll(`.lib-striscia[data-id="${id}"], .lib-strisce-percorso [data-id="${id}"]`).forEach(b => {
+                b.textContent = nome;
+                if (b.title) b.title = nome;
+            });
+            const perc = this._leggiPercorso();
+            if (perc?.some(x => x.id === id)) this._salvaPercorso(perc.map(x => x.id === id ? { id, nome } : x));
+        } catch (_) {}
+    }
+
+    /** Lezione aperta fuori dalla cartella mostrata (es. apertura automatica del mattino):
+     *  il percorso la segue risalendo i genitori su Drive (al massimo 10 livelli).
+     *  Mai salto, mai _puntoSelezionato. Se l'utente nel frattempo naviga, vince lui. */
+    async _seguiCartellaLezione(fileId) {
+        try {
+            if (!this.strisceEl?.querySelector || !this._vistaStrisce()) return;
+            if (this.strisceEl.querySelector(`.lib-strisce-contenuto > .tree-item.lesson[data-file-id="${fileId}"]`)) return;
+            const radice = this.drive.lessonsFolderId;
+            if (!radice) return;
+            const prima = JSON.stringify(this._leggiPercorso());
+            const catena = [];
+            let meta = await this.drive._apiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=parents`);
+            let arrivato = false;
+            for (let salto = 0; salto < 10; salto++) {
+                const padre = meta?.parents?.[0];
+                if (!padre) break;
+                if (padre === radice) { arrivato = true; break; }
+                meta = await this.drive._apiFetch(`https://www.googleapis.com/drive/v3/files/${padre}?fields=name,parents`);
+                catena.unshift({ id: padre, nome: meta?.name || '' });
+            }
+            if (!arrivato) return; // fuori dalla libreria: il percorso resta quello memorizzato
+            if (this.currentFileId !== fileId || JSON.stringify(this._leggiPercorso()) !== prima) return;
+            if (JSON.stringify(catena) === prima && this.panel?.classList.contains('lib-strisce-pronta')) return;
+            this._salvaPercorso(catena);
+            this._aggiornaStrisce(); // supera un'eventuale costruzione in corso col percorso vecchio
+        } catch (_) {}
+    }
+
+    // ── Maniglia di ridimensionamento del pannello (entrambe le viste) ──
+
+    static _limitaLarghezza(w, schermo) {
+        const max = Math.max(250, Math.min(620, Math.floor(schermo * 0.9)));
+        return Math.round(Math.max(250, Math.min(max, w)));
+    }
+
+    _larghezzaPredefinita() {
+        this.panel?.style.removeProperty('--lib-larghezza');
+        try { localStorage.removeItem('eduboard-lib-larghezza'); } catch (_) {}
+    }
+
+    _initManiglia() {
+        const m = document.getElementById('library-maniglia');
+        const panel = this.panel;
+        if (!m || !panel || !m.addEventListener) return;
+        try {
+            const salvata = parseInt(localStorage.getItem('eduboard-lib-larghezza') || '', 10);
+            if (salvata > 0) panel.style.setProperty('--lib-larghezza', LibraryManager._limitaLarghezza(salvata, window.innerWidth) + 'px');
+        } catch (_) {}
+        let x0 = 0, w0 = 0, attivo = false, mosso = false, ultimoTocco = 0;
+        m.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            try { m.setPointerCapture(e.pointerId); } catch (_) {}
+            attivo = true; mosso = false;
+            x0 = e.clientX;
+            w0 = panel.getBoundingClientRect().width;
+            m.classList.add('attiva');
+        });
+        m.addEventListener('pointermove', (e) => {
+            if (!attivo) return;
+            const dx = e.clientX - x0;
+            if (!mosso && Math.abs(dx) < 4) return;
+            mosso = true;
+            // il pannello a destra si allarga trascinando verso sinistra
+            const w = LibraryManager._limitaLarghezza(panel.classList.contains('from-right') ? w0 - dx : w0 + dx, window.innerWidth);
+            panel.style.setProperty('--lib-larghezza', w + 'px');
+        });
+        const fine = (e) => {
+            if (!attivo) return;
+            attivo = false;
+            m.classList.remove('attiva');
+            if (mosso) {
+                const w = parseInt(panel.style.getPropertyValue('--lib-larghezza'), 10);
+                if (w > 0) { try { localStorage.setItem('eduboard-lib-larghezza', String(w)); } catch (_) {} }
+                ultimoTocco = 0;
+                return;
+            }
+            // doppio tocco (dito/penna, dove dblclick non sempre arriva) = larghezza di partenza
+            const ora = Date.now();
+            if (e.type === 'pointerup' && ora - ultimoTocco < 400) { this._larghezzaPredefinita(); ultimoTocco = 0; }
+            else ultimoTocco = e.type === 'pointerup' ? ora : 0;
+        };
+        m.addEventListener('pointerup', fine);
+        m.addEventListener('pointercancel', fine);
+        m.addEventListener('dblclick', (e) => { e.stopPropagation(); this._larghezzaPredefinita(); });
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
     // RENDER ALBERO RICORSIVO
     // ──────────────────────────────────────────────────────────────────────────
 
@@ -1713,6 +2067,8 @@ class LibraryManager {
             // Click su TUTTA la riga cartella → espandi/collassa + seleziona
             item.addEventListener('click', async (e) => {
                 e.stopPropagation();
+                // vista a strisce: la riga cartella fa ENTRARE nella cartella, non la espande
+                if (container._percorso) { this._vaiAlPercorso([...container._percorso, { id: folder.id, nome: folder.name }], true); return; }
                 this._selectFolder(folder.id, item);
 
                 const isOpen = subContainer.style.display !== 'none';
@@ -1732,7 +2088,7 @@ class LibraryManager {
             });
 
             // Espandi solo le cartelle che l'utente ha aperto esplicitamente.
-            if (this._expandedFolders.has(folder.id)) {
+            if (!container._percorso && this._expandedFolders.has(folder.id)) { // mai nelle strisce
                 const espansione = expandFolder(); // non awaita per non bloccare il render iniziale
                 // Durante una ricostruzione silenziosa invece serve aspettarle tutte,
                 // altrimenti l'albero viene messo a schermo ancora incompleto e si vede
@@ -2003,6 +2359,7 @@ class LibraryManager {
             // Memorizza fileId corrente per ripristino posizione
             this.currentFileId = fileId;
             this._ultimaLezioneAperta = fileId;
+            this._seguiCartellaLezione(fileId); // vista a strisce: il percorso va nella sua cartella
             // Evidenzia subito la lezione nel pannello (se aperto) o alla prossima apertura
             setTimeout(() => this._highlightCurrentLesson(), 100);
             window.autoSaveMgr?.endLoading();
@@ -2060,6 +2417,8 @@ class LibraryManager {
     /**
      * Click che APRE una cartella: riapre l'ultima lezione usata lì, sulla sua pagina.
      * Nessun segnaposto, lezione sparita o già aperta → non carica nulla.
+     * subContainer = dove stanno le righe della cartella: il sottoalbero nell'albero,
+     * il contenuto principale nella vista a strisce.
      */
     async _saltaAlSegnaposto(folderId, subContainer) {
         try {
@@ -2277,6 +2636,8 @@ class LibraryManager {
         if (etichetta) etichetta.textContent = pulito;
         // 2. Nome usato da duplica/elimina/rinomina di quella stessa riga
         if (riga?._entry) riga._entry.name = pulito;
+        // 2b. Stessa cosa nella vista a strisce (righe, linguette, percorso)
+        this._rinominaInStrisce(fileId, pulito);
 
         if (this.currentFileId !== fileId) return;
 
