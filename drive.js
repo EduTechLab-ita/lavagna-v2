@@ -376,6 +376,7 @@ class DriveManager {
         this.bgFolderId      = null;
         this._folderColorsId = null;
         this._prefsFileId    = null;
+        this._prefsCache     = null;
         sessionStorage.removeItem('eduboard_drive_session');
         localStorage.removeItem('eduboard_drive_session');
         localStorage.removeItem('eduboard_user_email');
@@ -409,6 +410,7 @@ class DriveManager {
             this.bgFolderId      = null;
             this._folderColorsId = null;
             this._prefsFileId    = null;
+            this._prefsCache     = null;
             // Anche la libreria ha uno stato "già caricato" che altrimenti farebbe
             // solo un background refresh soggetto a cooldown di 3 min, mostrando
             // ancora l'albero del vecchio account.
@@ -638,13 +640,24 @@ class DriveManager {
      */
     async _savePrefs(data) {
         if (!this.rootFolderId) return;
-        try {
-            if (!this._prefsFileId) {
-                this._prefsFileId = await this._findFileInFolder('_prefs.json', this.rootFolderId);
-            }
-            const newId = await this._uploadMultipart('_prefs.json', data, this._prefsFileId || null, this.rootFolderId);
-            if (newId) this._prefsFileId = newId;
-        } catch (_) {}
+        // Fonde con quanto c'è già (prima sostituiva l'intero file: salvare lastLesson avrebbe
+        // cancellato i segnaposti delle cartelle). I salvataggi vanno in fila, uno per volta.
+        this._prefsCoda = (this._prefsCoda || Promise.resolve()).then(async () => {
+            try {
+                if (!this._prefsCache) {
+                    await this._loadPrefs();
+                    // file presente ma non letto (rete, token): non scrivere, si perderebbe il resto
+                    if (!this._prefsCache && this._prefsFileId) return;
+                }
+                const base = this._prefsCache || {};
+                const unito = { ...base, ...data };
+                if (data.cartelle) unito.cartelle = { ...(base.cartelle || {}), ...data.cartelle };
+                this._prefsCache = unito;
+                const newId = await this._uploadMultipart('_prefs.json', unito, this._prefsFileId || null, this.rootFolderId);
+                if (newId) this._prefsFileId = newId;
+            } catch (_) {}
+        });
+        return this._prefsCoda;
     }
 
     /** Carica le preferenze utente da _prefs.json su Drive. Restituisce l'oggetto o null. */
@@ -654,9 +667,18 @@ class DriveManager {
             if (!this._prefsFileId) {
                 this._prefsFileId = await this._findFileInFolder('_prefs.json', this.rootFolderId);
             }
-            if (!this._prefsFileId) return null;
-            return await this.loadLesson(this._prefsFileId); // loadLesson legge qualsiasi JSON da Drive
+            if (!this._prefsFileId) { this._prefsCache = {}; return null; }
+            const prefs = await this.loadLesson(this._prefsFileId); // loadLesson legge qualsiasi JSON da Drive
+            if (prefs && typeof prefs === 'object') this._prefsCache = prefs;
+            return prefs;
         } catch (_) { return null; }
+    }
+
+    /** Preferenze dalla memoria se già lette, altrimenti da Drive (una volta). Mai eccezioni. */
+    async _getPrefs() {
+        if (this._prefsCache) return this._prefsCache;
+        await this._loadPrefs();
+        return this._prefsCache || null;
     }
 
     /** Salva i colori cartelle (da localStorage) su Drive come _folder_colors.json. */
@@ -1704,6 +1726,8 @@ class LibraryManager {
                     this._expandedFolders.add(folder.id); // utente ha aperto
                     this._saveExpandedFolders();
                     await expandFolder();
+                    // solo all'apertura fatta dall'utente: riapre l'ultima lezione di questa cartella
+                    this._saltaAlSegnaposto(folder.id, subContainer).catch(() => {});
                 }
             });
 
@@ -1876,6 +1900,16 @@ class LibraryManager {
                 if (!canContinue) return;
             }
         }
+        // Lezione che si sta lasciando: il suo segnaposto ricorda la pagina dove era adesso
+        // (solo in memoria, va su Drive col prossimo salvataggio delle preferenze)
+        try {
+            const segnaposti = this.drive._prefsCache?.cartelle;
+            if (segnaposti && this.currentFileId && this.currentFileId !== fileId && window.pageManager) {
+                for (const s of Object.values(segnaposti)) {
+                    if (s?.fileId === this.currentFileId) s.lastPage = window.pageManager.currentIndex;
+                }
+            }
+        } catch (_) {}
         try {
             window.autoSaveMgr?.beginLoading();
             toast('Caricamento lezione...', 'info');
@@ -1982,7 +2016,8 @@ class LibraryManager {
             const _lastLessonData = { fileId, fileName, userEmail: this.drive?.userEmail || null, lastPage: startPage };
             localStorage.setItem('eduboard_last_lesson', JSON.stringify(_lastLessonData));
             // Salva anche su Drive: ripristino indipendente dalla cache del browser (es. Chromebook)
-            this.drive._savePrefs({ lastLesson: _lastLessonData }).catch(() => {});
+            // (insieme al segnaposto della sua cartella: un solo salvataggio)
+            this._scriviSegnaposto(fileId, fileName, startPage, { lastLesson: _lastLessonData });
             // NON chiude il pannello: rimane aperto stile OneNote per passare velocemente tra lezioni.
             // centerView si adatta alle dimensioni correnti (pannello aperto o chiuso).
             setTimeout(() => panMgr?.centerView(), 100);
@@ -1993,6 +2028,60 @@ class LibraryManager {
             if (opts.silenzioso) { console.warn('[EduBoard] apertura automatica fallita:', fileName, err?.message || err); return; }
             toast('Errore apertura lezione: ' + err.message, 'error');
         }
+    }
+
+    /**
+     * Segnaposto per cartella (_prefs.json → cartelle[folderId]): l'ultima lezione aperta o
+     * salvata in quella cartella (solo la cartella DIRETTA) e la sua pagina.
+     * Fire-and-forget: non lancia mai eccezioni. `extra` = altri campi da salvare insieme.
+     */
+    _scriviSegnaposto(fileId, fileName, lastPage, extra, folderId) {
+        // cartella dai dati locali, letti SUBITO (prima di qualsiasi attesa)
+        let cartella = folderId || null;
+        try {
+            if (!cartella && this._puntoSelezionato?.fileId === fileId) cartella = this._puntoSelezionato.folderId || null;
+            if (!cartella) cartella = this.treeEl?.querySelector(`.tree-item.lesson[data-file-id="${fileId}"]`)?.dataset.folderId || null;
+        } catch (_) {}
+        (async () => {
+            const dati = { ...(extra || {}) };
+            try {
+                if (!cartella) {
+                    const meta = await this.drive._apiFetch(
+                        `https://www.googleapis.com/drive/v3/files/${fileId}?fields=parents`
+                    );
+                    cartella = meta?.parents?.[0] || null;
+                }
+                if (cartella) dati.cartelle = { [cartella]: { fileId, fileName, lastPage: lastPage || 0 } };
+            } catch (_) {}
+            if (Object.keys(dati).length) await this.drive._savePrefs(dati);
+        })().catch(() => {});
+    }
+
+    /**
+     * Click che APRE una cartella: riapre l'ultima lezione usata lì, sulla sua pagina.
+     * Nessun segnaposto, lezione sparita o già aperta → non carica nulla.
+     */
+    async _saltaAlSegnaposto(folderId, subContainer) {
+        try {
+            const punto = this._puntoSelezionato;
+            const prefs = await this.drive._getPrefs();
+            const s = prefs?.cartelle?.[folderId];
+            if (!s?.fileId) return;
+            // nel frattempo l'utente ha chiuso la cartella o toccato altro: lascia stare
+            if (subContainer.style.display === 'none' || this._puntoSelezionato !== punto) return;
+            if (s.fileId === this.currentFileId) { this._highlightCurrentLesson(); return; }
+            const riga = subContainer.querySelector(`.tree-item.lesson[data-file-id="${s.fileId}"][data-folder-id="${folderId}"]`);
+            if (!riga) return; // cancellata o spostata
+            // lavagna nuova non salvata (si sta scegliendo dove salvarla) o salvataggio in corso:
+            // aprire qui farebbe comparire il dialogo o l'avviso — niente salto
+            if (typeof CONFIG !== 'undefined' && CONFIG.isDirty && !this.currentFileId) return;
+            if (window.autoSaveMgr?.isSaving()) return;
+            // nome attuale della riga (rinomine successive al segnaposto), il salvato come riserva
+            const nome = riga.querySelector('.tree-label')?.textContent?.trim();
+            const fileName = nome ? nome + '.json' : s.fileName;
+            this._puntoSelezionato = { folderId, fileId: s.fileId };
+            await this.openLesson(s.fileId, fileName, s.lastPage || 0, { silenzioso: true });
+        } catch (err) { console.warn('[EduBoard] salto all\'ultima lezione della cartella:', err?.message || err); }
     }
 
     /**
@@ -2086,6 +2175,7 @@ class LibraryManager {
                 // la prossima lezione nuova andrà sotto questa: lezioni nuove in fila, in ordine
                 this._puntoSelezionato = { folderId: targetFolder, fileId: savedFileId };
                 localStorage.setItem('eduboard_last_lesson', JSON.stringify({ fileId: savedFileId, fileName: name.trim() + '.json', userEmail: this.drive?.userEmail || null }));
+                this._scriviSegnaposto(savedFileId, name.trim() + '.json', window.pageManager?.currentIndex || 0, null, targetFolder);
             }
 
             CONFIG.projectName = name.trim();
